@@ -10,7 +10,8 @@ import { routeSchedule } from "../src/signs/calendar.js";
 import { editorHistory, issueRegister, routeHistory, shutdownReport } from "../src/signs/reports.js";
 import { explainDisplay, overlappingDisplays, routeHandoff } from "../src/signs/explain.js";
 import { stopSummary, walkSchedule } from "../src/signs/sweep.js";
-import { area, layout, program, project, window } from "../examples/fixtures.js";
+import { buildTimeline } from "../src/signs/timeline.js";
+import { area, layout, parts, program, project, window } from "../examples/fixtures.js";
 
 test("strict categories are scoped to the exact typed record", () => {
   const p = project();
@@ -209,4 +210,155 @@ test("language and issue registers expose exact counts under paging", () => {
   assert.equal(issues.omitted, 2);
   assert.deepEqual(issues.byReason, { "caption pending": 3 });
   assert.throws(() => compareLanguages(data, area, "zh", "zh", 1), /choose|select/);
+});
+
+test("a relocation stands after the old stop closes and stale paperwork is superseded", () => {
+  const p = project();
+  const relocated = { ...p.event, revision: 2, stop: "lake" };
+  const moveCaption = { ...p.first, revision: 2, text: "湖畔续演" };
+  const moveReview = { ...p.c1, revision: 2, textHash: captionHash(moveCaption.text) };
+  const dance = { ...p.event, display: "dance", start: 40, end: 90 };
+  const danceCaption = { ...p.first, display: "dance", text: "岭上独舞" };
+  const danceReview = { ...p.c1, display: "dance", textHash: captionHash(danceCaption.text) };
+  const data = program([p.route, p.event, relocated, dance, p.closure],
+    [p.first, p.c1, moveCaption, moveReview, danceCaption, danceReview]);
+  // Before the closure only revision 2 at the lake is current; revision 1 paperwork is superseded
+  const before = routeSchedule(data, area, 1, 40, 55);
+  assert.deepEqual(before.events.map(row => [row.record.display, row.record.revision, row.record.stop]).sort(),
+    [["dance", 1, "ridge"], ["show", 2, "lake"]]);
+  assert.equal(before.blocked.length, 0);
+  // During the ridge closure the lake performance stays open while the ridge display is rerouted
+  const during = walkSchedule(data, area, 1, 40, 90, "zh", 200);
+  const heldSpans = during.spans.filter(span => span.held.length);
+  assert.deepEqual(heldSpans.map(span => [span.from, span.until, span.held]),
+    [[55, 65, [{ slot: "dance", reason: "closed stop" }]]]);
+  assert.deepEqual(during.totals, { openMinutes: 40, heldMinutes: 10, quietMinutes: 0, unavailableMinutes: 0 });
+  // The moved show remains visible throughout, including the closure window
+  const closureWindow = routeSchedule(data, area, 1, 55, 65);
+  assert.deepEqual(closureWindow.events.map(row => [row.record.display, row.record.stop]),
+    [["show", "lake"]]);
+  assert.deepEqual(closureWindow.blocked.map(row => [row.display, row.cause]), [["dance", "closed stop"]]);
+  // A second independent stop keeps its own parallel programme untouched
+  const choir = { ...p.event, display: "choir", stop: "lake", start: 55, end: 65 };
+  const choirCaption = { ...p.first, display: "choir", text: "湖边和声" };
+  const choirReview = { ...p.c1, display: "choir", textHash: captionHash(choirCaption.text) };
+  const twin = program([p.route, p.event, relocated, dance, choir, p.closure],
+    [moveCaption, moveReview, danceCaption, danceReview, choirCaption, choirReview]);
+  const view = routeSchedule(twin, area, 1, 55, 65);
+  assert.deepEqual(view.events.map(row => row.record.display).sort(), ["choir", "show"]);
+});
+
+test("the timeline never throws past two hundred boundaries and keeps exact totals", () => {
+  const p = project();
+  const records: unknown[] = [p.route];
+  for (let i = 0; i < 250; i++) {
+    records.push({ ...p.event, display: "d" + i, start: 10 + i, end: 12 + i });
+  }
+  const data = program(records, []);
+  const walk = walkSchedule(data, area, 1, 0, 400, "zh", 200);
+  assert.equal(walk.spans.length, 200);
+  assert.ok(walk.omitted > 0);
+  const sums = walk.totals;
+  assert.equal(sums.openMinutes + sums.heldMinutes + sums.quietMinutes + sums.unavailableMinutes, 400);
+  // The full engine still carries every interval behind the page boundary
+  const full = buildTimeline(data, area, 1, 0, 400, ["zh"]);
+  assert.ok(full.spans.length > 200);
+  assert.equal(full.totals.heldMinutes, sums.heldMinutes);
+});
+
+test("stop summaries account for intervals beyond the two hundred span page", () => {
+  const p = project();
+  const records: unknown[] = [p.route];
+  const captions: unknown[] = [];
+  for (let i = 0; i < 150; i++) {
+    const display = "d" + i;
+    records.push({ ...p.event, display, start: 10 + i * 2, end: 11 + i * 2 });
+    if (i % 2 === 0) {
+      const caption = { ...p.first, display, text: "文本" + i };
+      captions.push(caption, { ...p.c1, display, textHash: captionHash(caption.text) });
+    }
+  }
+  const data = program(records, captions);
+  const summary = stopSummary(data, area, 1, 0, 320, "zh");
+  assert.equal(summary.stops[0].liveMinutes, 75);
+  assert.equal(summary.stops[0].notices.length, 75);
+});
+
+test("competing closure paperwork holds only the disputed interval, not the replacement event", () => {
+  const p = project();
+  const relocated = { ...p.event, revision: 2, stop: "lake" };
+  const moveCaption = { ...p.first, revision: 2, text: "湖畔续演" };
+  const moveReview = { ...p.c1, revision: 2, textHash: captionHash(moveCaption.text) };
+  const dance = { ...p.event, display: "dance", start: 40, end: 90 };
+  const danceCaption = { ...p.first, display: "dance", text: "岭上独舞" };
+  const danceReview = { ...p.c1, display: "dance", textHash: captionHash(danceCaption.text) };
+  const rivalClosure = { ...p.closure, reason: "另一份通知", start: 50, end: 70 };
+  const contested = openProgram([
+    { id: "route", data: consume("route", [layout([p.route, p.event, relocated, dance, p.closure])]) },
+    { id: "editors", data: consume("editors",
+      [layout([moveCaption, moveReview, danceCaption, danceReview, rivalClosure])]) },
+  ]);
+  const walk = walkSchedule(contested, area, 1, 40, 90, "zh", 200);
+  assert.deepEqual(walk.spans.filter(span => span.held.length)
+    .map(span => [span.from, span.until, span.held[0].reason]),
+    [[50, 70, "closed stop"]]);
+  assert.equal(walk.totals.heldMinutes, 20);
+  assert.equal(walk.totals.openMinutes, 30);
+  // The replacement event at the independent stop stays open for the whole disputed window
+  assert.deepEqual(routeSchedule(contested, area, 1, 50, 70).events
+    .map(row => [row.record.display, row.record.stop]), [["show", "lake"]]);
+  // A single accepted closure keeps the narrower ten-minute hold
+  const plain = program([p.route, p.event, relocated, dance, p.closure],
+    [moveCaption, moveReview, danceCaption, danceReview]);
+  assert.equal(walkSchedule(plain, area, 1, 40, 90, "zh", 200).totals.heldMinutes, 10);
+});
+
+test("six thousand events page to two hundred spans with totals covering the whole window", () => {
+  const p = project();
+  const records: unknown[] = [{ ...p.route, stops: ["ridge", "lake"] }];
+  const captions: unknown[] = [];
+  let seed = 7;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  for (let i = 0; i < 6000; i++) {
+    const start = Math.floor(rnd() * 43100);
+    records.push({ kind: "event", area, routeRevision: 1, revision: 1, display: "show-" + i,
+      stop: i % 2 ? "ridge" : "lake", start, end: start + 2 + Math.floor(rnd() * 60) });
+    if (i % 3 === 0) {
+      const caption = { ...p.first, display: "show-" + i, text: "节目" + i + "🎐" };
+      captions.push(caption, { ...p.c1, display: "show-" + i, textHash: captionHash(caption.text) });
+    }
+  }
+  const data = program(records, captions);
+  const walk = walkSchedule(data, area, 1, 0, 43200, "zh", 200);
+  assert.equal(walk.spans.length, 200);
+  const totals = walk.totals;
+  assert.equal(totals.openMinutes + totals.heldMinutes + totals.quietMinutes + totals.unavailableMinutes, 43200);
+  assert.equal(walk.omitted, buildTimeline(data, area, 1, 0, 43200, ["zh"]).spans.length - 200);
+});
+
+test("byte splits through labels, length digits and multibyte text never change the timeline", () => {
+  const p = project();
+  const records: unknown[] = [p.route, p.closure];
+  const captions: unknown[] = [p.first, p.c1];
+  for (let i = 0; i < 220; i++) {
+    const display = "show-" + i;
+    records.push({ ...p.event, display, start: 10 + i, end: 13 + i });
+    const caption = { ...p.first, display, text: "山地字幕" + i + "🎐" };
+    captions.push(caption, { ...p.c1, display, textHash: captionHash(caption.text) });
+  }
+  const streamA = layout(records);
+  const streamB = layout(captions);
+  const whole = openProgram([
+    { id: "route", data: consume("route", [streamA]) },
+    { id: "editors", data: consume("editors", [streamB]) },
+  ]);
+  const expected = walkSchedule(whole, area, 1, 0, 400, "zh", 200);
+  // 1- and 3-byte chunks guarantee cuts inside UTF-8 sequences, length digits and labels
+  for (const chunk of [1, 2, 3, 7, 64, 4096]) {
+    const split = openProgram([
+      { id: "route", data: consume("route", parts(streamA, chunk)) },
+      { id: "editors", data: consume("editors", parts(streamB, chunk)) },
+    ]);
+    assert.deepEqual(walkSchedule(split, area, 1, 0, 400, "zh", 200), expected);
+  }
 });
